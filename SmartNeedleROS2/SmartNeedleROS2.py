@@ -83,6 +83,14 @@ CORRECTION_ARROW_COLOR = (1.0, 0.6, 0.0)            # orange
 CORRECTION_ARROW_SATURATED_COLOR = (0.9, 0.1, 0.1)  # red: at the safety limit
 CORRECTION_ARROW_MIN_MM = 0.05                      # smaller corrections show no arrow
 DEFAULT_CORRECTION_ARROW_SCALE = 5.0
+# Ghost of the sensed needle shape just before the latest step, to compare the bending that the
+# step corrected with the needle after it. Its hub end is where the needle guide was.
+PREVIOUS_SHAPE_GHOST_NAME = "PreviousShapeGhost"
+PREVIOUS_SHAPE_GHOST_COLOR = (0.4, 0.6, 1.0)  # blue, like the live shape
+PREVIOUS_SHAPE_GHOST_OPACITY = 0.35
+# Faint arrow for the latest step's correction, from the ghost toward the needle now
+LAST_CORRECTION_ARROW_NAME = "LastCorrectionArrow"
+LAST_CORRECTION_ARROW_OPACITY = 0.35
 # trajcontrol states (TrajectoryStatus.state) as shown to the user, and those that allow each command
 TRAJECTORY_STATE_NAMES = {"no_plan": "No plan", "planned": "Planned", "lining_up": "Lining up with the target",
                           "lined_up": "Lined up with the target", "advancing": "Advancing to the skin entry",
@@ -575,7 +583,9 @@ class SmartNeedleROS2Widget(ScriptedLoadableModuleWidget):
     # Display: an arrow for the next step's correction
     correctionDisplayGroupBox = qt.QGroupBox("Display")
     trajectoryLayout.addWidget(correctionDisplayGroupBox)
-    correctionDisplayLayout = qt.QHBoxLayout(correctionDisplayGroupBox)
+    correctionDisplayGroupLayout = qt.QVBoxLayout(correctionDisplayGroupBox)
+    correctionDisplayLayout = qt.QHBoxLayout()
+    correctionDisplayGroupLayout.addLayout(correctionDisplayLayout)
     self.showCorrectionArrowCheckBox = qt.QCheckBox("Show Next Correction Arrow")
     self.showCorrectionArrowCheckBox.checked = True
     self.showCorrectionArrowCheckBox.toolTip = ("Arrow on the needle at the skin entry depth, in the direction the next step "
@@ -591,6 +601,13 @@ class SmartNeedleROS2Widget(ScriptedLoadableModuleWidget):
     self.correctionArrowScaleBox.suffix = " ×"
     self.correctionArrowScaleBox.toolTip = "Arrow length per mm of correction (corrections are a few mm at most)"
     correctionDisplayLayout.addWidget(self.correctionArrowScaleBox)
+    self.showGhostCheckBox = qt.QCheckBox("Show Last Step")
+    self.showGhostCheckBox.checked = True
+    self.showGhostCheckBox.toolTip = ("A faint copy of the sensed needle shape just before the latest step (its hub end is where "
+                                      "the needle guide was) and a faint arrow for the step's correction, from it toward the needle "
+                                      "now (Arrow Scale applies). A step inserts and corrects in one move, from the shape before "
+                                      "it. Needs the Sensorized Needle shape; cleared when the insertion is reset.")
+    correctionDisplayGroupLayout.addWidget(self.showGhostCheckBox)
 
     # Refreshes the planning points, the status and continuous stepping
     self.trajectoryTimer = qt.QTimer()
@@ -1236,6 +1253,7 @@ class SmartNeedleROS2Widget(ScriptedLoadableModuleWidget):
 
     self.logic.updateCorrectionArrow(status if self.showCorrectionArrowCheckBox.checked else None,
                                      self.correctionArrowScaleBox.value)
+    self.logic.updateShapeGhost(status, self.showGhostCheckBox.checked, self.correctionArrowScaleBox.value)
 
     if autoStepping:
       self.autoStep(connected, status, busy)
@@ -1775,6 +1793,8 @@ class SmartNeedleROS2Logic(ScriptedLoadableModuleLogic):
     self.trajectoryCallPending = None  # command waiting for its response
     self.trajectoryFailureCount = 0    # commands that failed or were refused
     self.lastTrajectoryResponse = ""
+    self.ghostPending = None           # shape before the next step, see updateShapeGhost
+    self.ghostStep = None              # step that the shape ghost was taken before
 
   def getTrajectoryConnection(self):
     # Returns (state, text). state: disconnected, error, waiting or connected
@@ -1908,31 +1928,43 @@ class SmartNeedleROS2Logic(ScriptedLoadableModuleLogic):
     base = robot.GetNthNodeReference("lookup", 0) if robot is not None else None
     arrow = None
     if status is not None and status.next_valid and not status.robot_busy and base is not None:
-      correction = [1000.0*status.next_correction.x, 0.0, 1000.0*status.next_correction.z]
-      length = math.sqrt(correction[0]**2 + correction[2]**2)
-      if length >= CORRECTION_ARROW_MIN_MM:
-        start = [1000.0*status.robot_position.x, 1000.0*status.skin_entry.y, 1000.0*status.robot_position.z]
-        saturated = status.next_saturated_horizontal or status.next_saturated_vertical
-        arrow = (tuple(round(v, 3) for v in start + correction), round(scale, 2), saturated)
+      arrow = self.getCorrectionArrow([status.robot_position.x, status.skin_entry.y, status.robot_position.z],
+                                      status.next_correction, scale,
+                                      status.next_saturated_horizontal or status.next_saturated_vertical)
+    self.showArrow(CORRECTION_ARROW_NAME, arrow, 1.0, base)
 
-    model = slicer.mrmlScene.GetFirstNodeByName(CORRECTION_ARROW_NAME)
+  def getCorrectionArrow(self, startM, correctionM, scale, saturated):
+    # Arrow description for showArrow: start [m] and correction (x, z) [m] in the robot frame, or
+    # None when the correction is too small to show
+    correction = [1000.0*correctionM.x, 0.0, 1000.0*correctionM.z]
+    if math.sqrt(correction[0]**2 + correction[2]**2) < CORRECTION_ARROW_MIN_MM:
+      return None
+    start = [1000.0*v for v in startM]
+    return (tuple(round(v, 3) for v in start + correction), round(scale, 2), saturated)
+
+  def showArrow(self, name, arrow, opacity, base):
+    # Shows arrow (from getCorrectionArrow) as the model name under base, or hides it (arrow None)
+    if not hasattr(self, "arrowsShown"):
+      self.arrowsShown = {}  # name -> arrow description of the model's polydata
+    model = slicer.mrmlScene.GetFirstNodeByName(name)
     if arrow is None:
-      if model is not None:
+      if model is not None and model.GetDisplayVisibility():
         model.SetDisplayVisibility(False)
-      self.correctionArrow = None
       return
     if model is None:
-      model = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLModelNode", CORRECTION_ARROW_NAME)
+      model = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLModelNode", name)
       model.CreateDefaultDisplayNodes()
       model.GetDisplayNode().SetVisibility2D(True)
-      self.correctionArrow = None
+      model.GetDisplayNode().SetOpacity(opacity)
+      self.arrowsShown[name] = None
     if model.GetTransformNodeID() != base.GetID():
       model.SetAndObserveTransformNodeID(base.GetID())
-    if arrow != getattr(self, "correctionArrow", None):
-      self.correctionArrow = arrow
+    if arrow != self.arrowsShown.get(name):
+      self.arrowsShown[name] = arrow
       model.SetAndObservePolyData(self.makeArrow(arrow[0][:3], arrow[0][3:], arrow[1]))
       model.GetDisplayNode().SetColor(*(CORRECTION_ARROW_SATURATED_COLOR if arrow[2] else CORRECTION_ARROW_COLOR))
-    model.SetDisplayVisibility(True)
+    if not model.GetDisplayVisibility():
+      model.SetDisplayVisibility(True)
 
   def makeArrow(self, start, vector, scale):
     # Arrow from start along vector, scale times its length, with a fixed thickness [mm]
@@ -1940,7 +1972,7 @@ class SmartNeedleROS2Logic(ScriptedLoadableModuleLogic):
     direction = [v / math.sqrt(sum(w*w for w in vector)) for v in vector]
     source = vtk.vtkArrowSource()
     source.SetTipLength(min(0.5, 4.0 / length))   # a 4 mm tip, at most half the arrow
-    source.SetTipRadius(1.5 / 15.0)               # with the 15 mm cross-section scale below: 1.5 mm
+    source.SetTipRadius(1.0 / 15.0)               # with the 15 mm cross-section scale below: 1 mm
     source.SetShaftRadius(0.5 / 15.0)             # 0.5 mm
     source.SetTipResolution(24)
     source.SetShaftResolution(24)
@@ -1969,6 +2001,81 @@ class SmartNeedleROS2Logic(ScriptedLoadableModuleLogic):
     arrow = vtk.vtkPolyData()
     arrow.DeepCopy(normals.GetOutput())
     return arrow
+
+  def updateShapeGhost(self, status, show, scale):
+    # Ghost of the sensed shape before the latest step. While a step is possible and the robot is
+    # still, the shape is noted (its polydata and pose in base_link); when the step starts, the noted
+    # shape becomes the ghost. It is drawn under base_link, so the registration places it.
+    robot = self.robotNode()
+    base = robot.GetNthNodeReference("lookup", 0) if robot is not None else None
+    state = status.state if status is not None else ""
+    if status is not None and state not in STEP_STATES + ["stepping", "finished"]:
+      self.ghostPending = None
+      self.setShapeGhost(None, base)  # a new insertion (or reset)
+    ghost = slicer.mrmlScene.GetFirstNodeByName(PREVIOUS_SHAPE_GHOST_NAME)
+    if base is None or status is None:
+      if ghost is not None:
+        ghost.SetDisplayVisibility(False)
+      self.showArrow(LAST_CORRECTION_ARROW_NAME, None, LAST_CORRECTION_ARROW_OPACITY, base)
+      return
+
+    pending = self.ghostPending
+    if pending is not None and (state == "stepping" or status.step != pending["step"]):
+      self.ghostPending = None
+      ghost = self.setShapeGhost(pending["shape"], base)
+      self.ghostStep = status.step
+    if state in STEP_STATES and not status.robot_busy:
+      self.ghostPending = {"step": status.step, "shape": self.getFreshShapeInFrame(base)}
+    if ghost is not None and ghost.GetDisplayVisibility() != show:
+      ghost.SetDisplayVisibility(show)
+
+    # The ghost's step correction, from where the needle guide was (command - correction) at the
+    # skin entry depth, like the next correction's arrow
+    arrow = None
+    if show and ghost is not None and status.step == self.ghostStep:
+      start = [status.command.x - status.correction.x, status.skin_entry.y, status.command.z - status.correction.z]
+      arrow = self.getCorrectionArrow(start, status.correction, scale,
+                                      status.saturated_horizontal or status.saturated_vertical)
+    self.showArrow(LAST_CORRECTION_ARROW_NAME, arrow, LAST_CORRECTION_ARROW_OPACITY, base)
+
+  def getFreshShapeInFrame(self, frame):
+    # (polydata, shape -> frame matrix) of the current sensed shape on the robot, or None. The
+    # polydata is kept as it is: each new shape replaces the model's polydata.
+    if self.lastReceipt is None or time.monotonic() - self.lastReceipt > NEEDLE_STALE_TIMEOUT_S:
+      return None
+    model = slicer.mrmlScene.GetFirstNodeByName(NEEDLE_MODEL_NAME)
+    if model is None or model.GetPolyData() is None or model.GetParentTransformNode() is None:
+      return None
+    matrix = vtk.vtkMatrix4x4()
+    slicer.vtkMRMLTransformNode.GetMatrixTransformBetweenNodes(model.GetParentTransformNode(), frame, matrix)
+    return model.GetPolyData(), matrix
+
+  def setShapeGhost(self, entry, base):
+    # Shows entry (from getFreshShapeInFrame) as a faint model under base, or removes the ghost
+    # (entry None). Returns the ghost model.
+    model = slicer.mrmlScene.GetFirstNodeByName(PREVIOUS_SHAPE_GHOST_NAME)
+    if entry is None:
+      if model is not None:
+        slicer.mrmlScene.RemoveNode(model)
+      return None
+    if model is None:
+      model = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLModelNode", PREVIOUS_SHAPE_GHOST_NAME)
+      model.CreateDefaultDisplayNodes()
+      model.GetDisplayNode().SetColor(*PREVIOUS_SHAPE_GHOST_COLOR)
+      model.GetDisplayNode().SetOpacity(PREVIOUS_SHAPE_GHOST_OPACITY)
+      model.GetDisplayNode().SetVisibility2D(True)
+    transform = vtk.vtkTransform()
+    transform.SetMatrix(entry[1])
+    transformFilter = vtk.vtkTransformPolyDataFilter()
+    transformFilter.SetInputData(entry[0])
+    transformFilter.SetTransform(transform)
+    transformFilter.Update()
+    poly = vtk.vtkPolyData()
+    poly.DeepCopy(transformFilter.GetOutput())
+    model.SetAndObservePolyData(poly)
+    if model.GetTransformNodeID() != base.GetID():
+      model.SetAndObserveTransformNodeID(base.GetID())
+    return model
 
   # -------------------------------------- Sensorized Needle --------------------------------------
 
